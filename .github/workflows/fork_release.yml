@@ -1,0 +1,135 @@
+name: Fork Linux Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v4.2.10-fix1)"
+        required: true
+        type: string
+      notes:
+        description: "Optional release notes"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build linux-musl-${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: linux-amd64-musl
+            arch: amd64
+          - target: linux-arm64-musl
+            arch: arm64
+    steps:
+      - name: Validate release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag: $TAG"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.4"
+
+      - name: Setup stable web frontend
+        id: web
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FRONTEND_REPO: ${{ vars.FRONTEND_REPO }}
+        run: |
+          set -e
+          REPO="${FRONTEND_REPO:-OpenListTeam/OpenList-Frontend}"
+          WEB_VERSION=$(gh release view -R "$REPO" --json tagName --jq .tagName)
+          echo "web_version=$WEB_VERSION" >> "$GITHUB_OUTPUT"
+          bash build.sh release web
+
+      - name: Build
+        uses: OpenListTeam/cgo-actions@d760a8ec1a6be1f8ec181229e11cb2671797f9e0 # v1.3.0
+        with:
+          targets: ${{ matrix.target }}
+          flags: -ldflags=-linkmode external -extldflags '-static -fpic'
+          static-link-for-musl: true
+          musl-target-format: $os-$musl-$arch
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          out-dir: build
+          x-flags: |
+            github.com/OpenListTeam/OpenList/v4/internal/conf.BuiltAt=$built_at
+            github.com/OpenListTeam/OpenList/v4/internal/conf.GitAuthor=The OpenList Projects Contributors <noreply@oplist.org>
+            github.com/OpenListTeam/OpenList/v4/internal/conf.GitCommit=$git_commit
+            github.com/OpenListTeam/OpenList/v4/internal/conf.Version=${{ inputs.tag }}
+            github.com/OpenListTeam/OpenList/v4/internal/conf.WebVersion=${{ steps.web.outputs.web_version }}
+          output: openlist
+
+      - name: Verify static binary
+        run: |
+          set -e
+          if readelf -l build/openlist | grep -q "Requesting program interpreter"; then
+            echo "Dynamic binary detected: build/openlist"
+            readelf -l build/openlist | grep "Requesting program interpreter" || true
+            exit 1
+          fi
+
+      - name: Package tarball
+        run: |
+          mkdir -p dist
+          chmod +x build/openlist
+          tar -czf "dist/openlist-linux-musl-${{ matrix.arch }}.tar.gz" -C build openlist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-linux-musl-${{ matrix.arch }}
+          path: dist/openlist-linux-musl-${{ matrix.arch }}.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd release-assets
+          md5sum openlist-linux-musl-*.tar.gz > md5-linux-musl.txt
+          cat md5-linux-musl.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          NOTES: ${{ inputs.notes }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -e
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --prerelease=false --latest
+          else
+            if [ -n "$NOTES" ]; then
+              gh release create "$TAG" release-assets/* -R "$GITHUB_REPOSITORY" --target "$TARGET_SHA" --title "$TAG" --notes "$NOTES" --latest
+            else
+              gh release create "$TAG" release-assets/* -R "$GITHUB_REPOSITORY" --target "$TARGET_SHA" --title "$TAG" --generate-notes --latest
+            fi
+          fi
