@@ -1,8 +1,11 @@
 package netease_music
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"net/http"
+	neturl "net/url"
 	"path"
 	"regexp"
 	"strconv"
@@ -16,19 +19,81 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
 
-func (d *NeteaseMusic) request(url, method string, opt ReqOption) ([]byte, error) {
+var apiPrefixRe = regexp.MustCompile(`/\w*api/`)
+
+func (d *NeteaseMusic) baseURL() string {
+	if d.apiBaseURL != "" {
+		return strings.TrimRight(d.apiBaseURL, "/")
+	}
+	return "https://music.163.com"
+}
+
+func parseCookieString(raw string) []*http.Cookie {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ";")
+	cookies := make([]*http.Cookie, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, value, ok := strings.Cut(part, "=")
+		name = strings.TrimSpace(name)
+		if !ok || name == "" {
+			continue
+		}
+		cookies = append(cookies, &http.Cookie{
+			Name:  name,
+			Value: strings.TrimSpace(value),
+		})
+	}
+	return cookies
+}
+
+func mergeCookies(groups ...[]*http.Cookie) string {
+	order := make([]string, 0)
+	values := make(map[string]string)
+	for _, group := range groups {
+		for _, c := range group {
+			if c == nil || c.Name == "" {
+				continue
+			}
+			if _, exists := values[c.Name]; !exists {
+				order = append(order, c.Name)
+			}
+			values[c.Name] = c.Value
+		}
+	}
+	if len(order) == 0 {
+		return ""
+	}
+	pairs := make([]string, 0, len(order))
+	for _, name := range order {
+		pairs = append(pairs, name+"="+values[name])
+	}
+	return strings.Join(pairs, "; ")
+}
+
+func eapiSignPath(rawURL, optURL string) (string, error) {
+	if optURL != "" {
+		return optURL, nil
+	}
+	u, err := neturl.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	return apiPrefixRe.ReplaceAllString(u.Path, "/api/"), nil
+}
+
+func (d *NeteaseMusic) request(rawURL, method string, opt ReqOption) ([]byte, error) {
 	req := base.RestyClient.R()
 
-	req.SetHeader("Cookie", d.Addition.Cookie)
+	baseCookies := parseCookieString(d.Addition.Cookie)
 
-	if strings.Contains(url, "music.163.com") {
+	if strings.Contains(rawURL, "music.163.com") {
 		req.SetHeader("Referer", "https://music.163.com")
-	}
-
-	if opt.cookies != nil {
-		for _, cookie := range opt.cookies {
-			req.SetCookie(cookie)
-		}
 	}
 
 	if opt.headers != nil {
@@ -38,25 +103,43 @@ func (d *NeteaseMusic) request(url, method string, opt ReqOption) ([]byte, error
 	}
 
 	data := opt.data
+	var cookieHeader string
 	if opt.crypto == "weapi" {
-		data = weapi(data)
-		re, _ := regexp.Compile(`/\w*api/`)
-		url = re.ReplaceAllString(url, "/weapi/")
+		cookieHeader = mergeCookies(baseCookies, opt.cookies)
+		weapiData := make(map[string]string, len(data)+1)
+		for k, v := range data {
+			weapiData[k] = v
+		}
+		if _, exists := weapiData["csrf_token"]; !exists && d.csrfToken != "" {
+			weapiData["csrf_token"] = d.csrfToken
+		}
+		data = weapi(weapiData)
+		rawURL = apiPrefixRe.ReplaceAllString(rawURL, "/weapi/")
 	} else if opt.crypto == "eapi" {
 		ch := new(Characteristic).fromDriver(d)
-		req.SetCookies(ch.toCookies())
-		data = eapi(opt.url, ch.merge(data))
-		re, _ := regexp.Compile(`/\w*api/`)
-		url = re.ReplaceAllString(url, "/eapi/")
+		ch.applyCookies(baseCookies, opt.cookies)
+		cookieHeader = mergeCookies(baseCookies, ch.toCookies(), opt.cookies)
+		signPath, err := eapiSignPath(rawURL, opt.url)
+		if err != nil {
+			return nil, err
+		}
+		data = eapi(signPath, ch.merge(data))
+		rawURL = apiPrefixRe.ReplaceAllString(rawURL, "/eapi/")
 	} else if opt.crypto == "linuxapi" {
-		re, _ := regexp.Compile(`/\w*api/`)
+		cookieHeader = mergeCookies(baseCookies, opt.cookies)
 		data = linuxapi(map[string]interface{}{
-			"url":    re.ReplaceAllString(url, "/api/"),
+			"url":    apiPrefixRe.ReplaceAllString(rawURL, "/api/"),
 			"method": method,
 			"params": data,
 		})
 		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36")
-		url = "https://music.163.com/api/linux/forward"
+		rawURL = "https://music.163.com/api/linux/forward"
+	} else {
+		cookieHeader = mergeCookies(baseCookies, opt.cookies)
+	}
+
+	if cookieHeader != "" {
+		req.SetHeader("Cookie", cookieHeader)
 	}
 
 	if opt.ctx != nil {
@@ -75,17 +158,23 @@ func (d *NeteaseMusic) request(url, method string, opt ReqOption) ([]byte, error
 		} else {
 			req.SetFormData(data)
 		}
-		res, err := req.Post(url)
+		res, err := req.Post(rawURL)
 		if err != nil {
 			return nil, err
+		}
+		if res.IsError() {
+			return nil, fmt.Errorf("netease music request failed with HTTP %d", res.StatusCode())
 		}
 		return res.Body(), nil
 	}
 
 	if method == http.MethodGet {
-		res, err := req.Get(url)
+		res, err := req.Get(rawURL)
 		if err != nil {
 			return nil, err
+		}
+		if res.IsError() {
+			return nil, fmt.Errorf("netease music request failed with HTTP %d", res.StatusCode())
 		}
 		return res.Body(), nil
 	}
@@ -146,8 +235,9 @@ func (d *NeteaseMusic) getSongObjs(args model.ListArgs) ([]model.Obj, error) {
 
 func (d *NeteaseMusic) getSongLink(file model.Obj) (*model.Link, error) {
 	body, err := d.request(
-		"https://music.163.com/api/song/enhance/player/url", http.MethodPost, ReqOption{
-			crypto: "linuxapi",
+		d.baseURL()+"/api/song/enhance/player/url", http.MethodPost, ReqOption{
+			crypto: "eapi",
+			url:    "/api/song/enhance/player/url",
 			data: map[string]string{
 				"ids": "[" + file.GetID() + "]",
 				"br":  "999000",
@@ -167,11 +257,27 @@ func (d *NeteaseMusic) getSongLink(file model.Obj) (*model.Link, error) {
 		return nil, err
 	}
 
+	if resp.Code != 0 && resp.Code != http.StatusOK {
+		return nil, fmt.Errorf("netease music get song link failed (code %d): %s", resp.Code, resp.errMsg())
+	}
+
 	if len(resp.Data) < 1 {
 		return nil, errs.ObjectNotFound
 	}
 
-	return &model.Link{URL: resp.Data[0].Url}, nil
+	songURL := resp.Data[0].Url
+	if songURL == "" {
+		if resp.Data[0].Code != 0 && resp.Data[0].Code != http.StatusOK {
+			return nil, fmt.Errorf("netease music song unavailable (code %d)", resp.Data[0].Code)
+		}
+		return nil, errs.ObjectNotFound
+	}
+
+	if strings.HasPrefix(songURL, "http://") {
+		songURL = "https://" + strings.TrimPrefix(songURL, "http://")
+	}
+
+	return &model.Link{URL: songURL}, nil
 }
 
 func (d *NeteaseMusic) getLyricObj(file model.Obj) (model.Obj, error) {
@@ -212,14 +318,39 @@ func (d *NeteaseMusic) getLyricObj(file model.Obj) (model.Obj, error) {
 }
 
 func (d *NeteaseMusic) removeSongObj(file model.Obj) error {
-	_, err := d.request("http://music.163.com/weapi/cloud/del", http.MethodPost, ReqOption{
-		crypto: "weapi",
+	body, err := d.request(d.baseURL()+"/api/cloud/del", http.MethodPost, ReqOption{
+		crypto: "eapi",
+		url:    "/api/cloud/del",
 		data: map[string]string{
 			"songIds": "[" + file.GetID() + "]",
 		},
+		cookies: []*http.Cookie{
+			{Name: "os", Value: "pc"},
+		},
 	})
+	if err != nil {
+		return err
+	}
 
-	return err
+	if len(bytes.TrimSpace(body)) == 0 {
+		return fmt.Errorf("netease music delete failed: empty response")
+	}
+
+	var resp DelResp
+	err = utils.Json.Unmarshal(body, &resp)
+	if err != nil {
+		return err
+	}
+
+	if resp.Code != http.StatusOK {
+		return fmt.Errorf("netease music delete failed (code %d): %s", resp.Code, resp.errMsg())
+	}
+
+	if len(resp.FailIds) > 0 {
+		return fmt.Errorf("netease music delete failed for song %s", file.GetID())
+	}
+
+	return nil
 }
 
 func (d *NeteaseMusic) putSongStream(ctx context.Context, stream model.FileStreamer, up driver.UpdateProgress) error {
