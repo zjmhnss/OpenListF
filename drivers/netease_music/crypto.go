@@ -91,7 +91,9 @@ func rsaEncrypt(buffer, key []byte) []byte {
 	pubInterface, _ := x509.ParsePKIXPublicKey(block.Bytes)
 	pub := pubInterface.(*rsa.PublicKey)
 	c := new(big.Int).SetBytes([]byte(buffers))
-	return c.Exp(c, big.NewInt(int64(pub.E)), pub.N).Bytes()
+	out := make([]byte, pub.Size())
+	c.Exp(c, big.NewInt(int64(pub.E)), pub.N).FillBytes(out)
+	return out
 }
 
 func getSecretKey() ([]byte, []byte) {
@@ -123,7 +125,7 @@ func eapi(url string, data map[string]interface{}) map[string]string {
 	digest := hex.EncodeToString(h.Sum(nil))
 	params := []byte(url + "-36cd479b6b5-" + string(text) + "-36cd479b6b5-" + digest)
 	return map[string]string{
-		"params": hex.EncodeToString(aesECBEncrypt(params, eapiKey)),
+		"params": strings.ToUpper(hex.EncodeToString(aesECBEncrypt(params, eapiKey))),
 	}
 }
 

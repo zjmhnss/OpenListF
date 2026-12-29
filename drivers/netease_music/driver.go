@@ -17,6 +17,7 @@ type NeteaseMusic struct {
 	csrfToken     string
 	musicU        string
 	fileMapByName map[string]model.Obj
+	apiBaseURL    string
 }
 
 func (d *NeteaseMusic) Config() driver.Config {

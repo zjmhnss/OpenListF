@@ -2,7 +2,9 @@ package netease_music
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,10 +22,31 @@ type HostsResp struct {
 	Upload []string `json:"upload"`
 }
 
+type CommonResp struct {
+	Code    int    `json:"code"`
+	Msg     string `json:"msg"`
+	Message string `json:"message"`
+}
+
+func (r CommonResp) errMsg() string {
+	if r.Msg != "" {
+		return r.Msg
+	}
+	return r.Message
+}
+
 type SongResp struct {
+	CommonResp
 	Data []struct {
-		Url string `json:"url"`
+		Code int    `json:"code"`
+		Url  string `json:"url"`
 	} `json:"data"`
+}
+
+type DelResp struct {
+	CommonResp
+	SuccIds []any `json:"succIds"`
+	FailIds []any `json:"failIds"`
 }
 
 type ListResp struct {
@@ -72,27 +95,62 @@ type ReqOption struct {
 
 type Characteristic map[string]string
 
+var characteristicCookieKeys = map[string]struct{}{
+	"osver":       {},
+	"deviceId":    {},
+	"mobilename":  {},
+	"appver":      {},
+	"versioncode": {},
+	"buildver":    {},
+	"resolution":  {},
+	"os":          {},
+	"channel":     {},
+	"NMTID":       {},
+}
+
 func (ch *Characteristic) fromDriver(d *NeteaseMusic) *Characteristic {
 	*ch = map[string]string{
 		"osver":       "",
 		"deviceId":    "",
 		"mobilename":  "",
-		"appver":      "6.1.1",
+		"appver":      "8.9.70",
 		"versioncode": "140",
 		"buildver":    strconv.FormatInt(time.Now().Unix(), 10),
 		"resolution":  "1920x1080",
+		"__csrf":      d.csrfToken,
 		"os":          "android",
 		"channel":     "",
-		"requestId":   strconv.FormatInt(time.Now().Unix()*1000, 10) + strconv.Itoa(int(random.RangeInt64(0, 1000))),
+		"requestId":   fmt.Sprintf("%d_%04d", time.Now().UnixMilli(), random.RangeInt64(0, 1000)),
 		"MUSIC_U":     d.musicU,
 	}
 	return ch
 }
 
+func (ch *Characteristic) applyCookies(baseCookies []*http.Cookie, overrides []*http.Cookie) {
+	for _, c := range baseCookies {
+		if _, ok := characteristicCookieKeys[c.Name]; ok && c.Value != "" {
+			(*ch)[c.Name] = c.Value
+		}
+	}
+	for _, c := range overrides {
+		if c != nil && c.Name != "" {
+			(*ch)[c.Name] = c.Value
+		}
+	}
+}
+
 func (ch Characteristic) toCookies() []*http.Cookie {
-	cookies := make([]*http.Cookie, 0)
+	keys := make([]string, 0, len(ch))
 	for k, v := range ch {
-		cookies = append(cookies, &http.Cookie{Name: k, Value: v})
+		if v != "" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+
+	cookies := make([]*http.Cookie, 0, len(keys))
+	for _, k := range keys {
+		cookies = append(cookies, &http.Cookie{Name: k, Value: ch[k]})
 	}
 	return cookies
 }
@@ -100,6 +158,7 @@ func (ch Characteristic) toCookies() []*http.Cookie {
 func (ch *Characteristic) merge(data map[string]string) map[string]interface{} {
 	body := map[string]interface{}{
 		"header": ch,
+		"e_r":    false,
 	}
 	for k, v := range data {
 		body[k] = v
