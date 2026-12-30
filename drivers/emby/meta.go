@@ -13,13 +13,14 @@ type Addition struct {
 	Username   string `json:"username"`
 	Password   string `json:"password"`
 	LinkMethod string `json:"link_method" type:"select" options:"stream,download" default:"stream"`
+	PageSize   int    `json:"page_size" type:"number" default:"500" help:"Max items per directory/page (default 500); large libraries are split into virtual page folders"`
 }
 
 var config = driver.Config{
 	Name:        "Emby",
 	LocalSort:   true,
 	NoUpload:    true,
-	DefaultRoot: "1",
+	DefaultRoot: "",
 	CheckStatus: true,
 }
 

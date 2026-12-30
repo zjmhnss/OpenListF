@@ -1,5 +1,7 @@
 package emby
 
+import "github.com/OpenListTeam/OpenList/v4/internal/model"
+
 type authReq struct {
 	Username string `json:"Username"`
 	Pw       string `json:"Pw"`
@@ -18,16 +20,20 @@ type listResp struct {
 }
 
 type embyItem struct {
-	Name        string `json:"Name"`
-	ID          string `json:"Id"`
-	Type        string `json:"Type"`
-	Path        string `json:"Path"`
-	SeriesName  string `json:"SeriesName"`
-	IndexNumber int    `json:"IndexNumber"`
-	ParentIndex int    `json:"ParentIndexNumber"`
-	IsFolder    bool   `json:"IsFolder"`
-	Size        int64  `json:"Size"`
-	DateCreated string `json:"DateCreated"`
+	Name         string            `json:"Name"`
+	ID           string            `json:"Id"`
+	Type         string            `json:"Type"`
+	MediaType    string            `json:"MediaType"`
+	Path         string            `json:"Path"`
+	Container    string            `json:"Container"`
+	SeriesID     string            `json:"SeriesId"`
+	SeriesName   string            `json:"SeriesName"`
+	IndexNumber  int               `json:"IndexNumber"`
+	ParentIndex  int               `json:"ParentIndexNumber"`
+	IsFolder     bool              `json:"IsFolder"`
+	Size         int64             `json:"Size"`
+	DateCreated  string            `json:"DateCreated"`
+	MediaSources []embyMediaSource `json:"MediaSources"`
 }
 
 type itemDetailResp struct {
@@ -37,5 +43,18 @@ type itemDetailResp struct {
 type embyMediaSource struct {
 	ID                   string `json:"Id"`
 	Container            string `json:"Container"`
+	Path                 string `json:"Path"`
+	Size                 int64  `json:"Size"`
 	SupportsDirectStream bool   `json:"SupportsDirectStream"`
+}
+
+type embyObj struct {
+	model.Object
+	ItemType    string
+	SeriesID    string
+	SeasonID    string
+	VirtualPage bool
+	PageParent  string
+	StartIndex  int
+	PageLimit   int
 }

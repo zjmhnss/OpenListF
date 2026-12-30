@@ -2,7 +2,6 @@ package emby
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -40,11 +39,10 @@ func (d *Emby) Init(ctx context.Context) error {
 		return fmt.Errorf("url is required")
 	}
 
-	if strings.TrimSpace(d.RootFolderID) == "" {
-		d.RootFolderID = "1"
+	d.RootFolderID = strings.TrimSpace(d.RootFolderID)
+	if d.client == nil {
+		d.client = base.HttpClient
 	}
-
-	d.client = base.HttpClient
 	d.token = strings.TrimSpace(d.ApiKey)
 	d.userID = strings.TrimSpace(d.UserID)
 
@@ -75,23 +73,145 @@ func (d *Emby) Drop(ctx context.Context) error {
 }
 
 func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
-	parentID := strings.TrimSpace(d.RootFolderID)
-	if dir != nil && strings.TrimSpace(dir.GetID()) != "" {
-		parentID = strings.TrimSpace(dir.GetID())
-	}
-
-	items, err := d.getItems(ctx, parentID)
-	if err != nil {
-		return nil, err
-	}
-
 	parentPath := "/"
 	if dir != nil && strings.TrimSpace(dir.GetPath()) != "" {
 		parentPath = dir.GetPath()
 	}
 
-	objs := make([]model.Obj, 0, len(items.Items))
-	for _, it := range items.Items {
+	if eo, ok := dir.(*embyObj); ok {
+		if eo.VirtualPage {
+			return d.listVirtualPage(ctx, eo, parentPath)
+		}
+		if strings.EqualFold(eo.ItemType, "Series") {
+			return d.listSeries(ctx, eo.ID, parentPath)
+		}
+		if strings.EqualFold(eo.ItemType, "Season") && eo.SeriesID != "" {
+			return d.listSeasonEpisodes(ctx, eo.SeriesID, eo.ID, parentPath)
+		}
+		return d.listFolder(ctx, eo.ID, parentPath)
+	}
+
+	rootID := strings.TrimSpace(d.RootFolderID)
+	if dir != nil && strings.TrimSpace(dir.GetID()) != "" {
+		rootID = strings.TrimSpace(dir.GetID())
+	}
+	isRoot := dir == nil || strings.TrimSpace(dir.GetPath()) == "" || strings.TrimSpace(dir.GetPath()) == "/"
+
+	if isRoot && (rootID == "" || rootID == "/" || rootID == "0") {
+		views, err := d.getViews(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return d.itemsToObjs(views.Items, parentPath, ""), nil
+	}
+
+	if isRoot && rootID == "1" {
+		objs, err := d.listFolder(ctx, "1", parentPath)
+		if err == nil && len(objs) == 0 {
+			views, viewErr := d.getViews(ctx)
+			if viewErr != nil {
+				return nil, viewErr
+			}
+			return d.itemsToObjs(views.Items, parentPath, ""), nil
+		}
+		return objs, err
+	}
+
+	return d.listFolder(ctx, rootID, parentPath)
+}
+
+func (d *Emby) listFolder(ctx context.Context, parentID, parentPath string) ([]model.Obj, error) {
+	pageSize := d.effectivePageSize()
+	first, err := d.getItemsPage(ctx, parentID, 0, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	if first.TotalRecordCount > pageSize && len(first.Items) < first.TotalRecordCount {
+		return buildVirtualPageObjs(parentID, parentPath, "", "", first.TotalRecordCount, pageSize), nil
+	}
+	limit := pageSize
+	if len(first.Items) >= first.TotalRecordCount {
+		limit = 0
+	}
+	items, err := collectPageItems(first, 0, limit, func(start, lim int) (*listResp, error) {
+		return d.getItemsPage(ctx, parentID, start, lim)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return d.itemsToObjs(items, parentPath, ""), nil
+}
+
+func (d *Emby) listSeries(ctx context.Context, seriesID, parentPath string) ([]model.Obj, error) {
+	seasons, err := d.getSeasons(ctx, seriesID)
+	if err == nil && seasons != nil && len(seasons.Items) > 0 {
+		for i := range seasons.Items {
+			seasons.Items[i].IsFolder = true
+			if strings.TrimSpace(seasons.Items[i].Type) == "" {
+				seasons.Items[i].Type = "Season"
+			}
+		}
+		return d.itemsToObjs(seasons.Items, parentPath, seriesID), nil
+	}
+	return d.listFolder(ctx, seriesID, parentPath)
+}
+
+func (d *Emby) listSeasonEpisodes(ctx context.Context, seriesID, seasonID, parentPath string) ([]model.Obj, error) {
+	pageSize := d.effectivePageSize()
+	first, err := d.getEpisodesPage(ctx, seriesID, seasonID, 0, pageSize)
+	if err != nil || first == nil || len(first.Items) == 0 {
+		return d.listFolder(ctx, seasonID, parentPath)
+	}
+	if first.TotalRecordCount > pageSize && len(first.Items) < first.TotalRecordCount {
+		return buildVirtualPageObjs(seasonID, parentPath, seriesID, seasonID, first.TotalRecordCount, pageSize), nil
+	}
+	limit := pageSize
+	if len(first.Items) >= first.TotalRecordCount {
+		limit = 0
+	}
+	items, err := collectPageItems(first, 0, limit, func(start, lim int) (*listResp, error) {
+		return d.getEpisodesPage(ctx, seriesID, seasonID, start, lim)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return d.itemsToObjs(items, parentPath, seriesID), nil
+}
+
+func (d *Emby) listVirtualPage(ctx context.Context, eo *embyObj, parentPath string) ([]model.Obj, error) {
+	pageLimit := eo.PageLimit
+	if pageLimit <= 0 {
+		pageLimit = d.effectivePageSize()
+	}
+	if eo.SeriesID != "" && eo.SeasonID != "" {
+		first, err := d.getEpisodesPage(ctx, eo.SeriesID, eo.SeasonID, eo.StartIndex, pageLimit)
+		if err != nil {
+			return nil, err
+		}
+		items, err := collectPageItems(first, eo.StartIndex, pageLimit, func(start, lim int) (*listResp, error) {
+			return d.getEpisodesPage(ctx, eo.SeriesID, eo.SeasonID, start, lim)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return d.itemsToObjs(items, parentPath, eo.SeriesID), nil
+	}
+	first, err := d.getItemsPage(ctx, eo.PageParent, eo.StartIndex, pageLimit)
+	if err != nil {
+		return nil, err
+	}
+	items, err := collectPageItems(first, eo.StartIndex, pageLimit, func(start, lim int) (*listResp, error) {
+		return d.getItemsPage(ctx, eo.PageParent, start, lim)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return d.itemsToObjs(items, parentPath, ""), nil
+}
+
+func (d *Emby) itemsToObjs(items []embyItem, parentPath, fallbackSeriesID string) []model.Obj {
+	objs := make([]model.Obj, 0, len(items))
+	for _, it := range items {
 		modified := time.Now()
 		if it.DateCreated != "" {
 			if t, parseErr := time.Parse(time.RFC3339Nano, it.DateCreated); parseErr == nil {
@@ -101,25 +221,26 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 
 		name := strings.TrimSpace(it.Name)
 		id := strings.TrimSpace(it.ID)
+		isFolder := isFolderItem(it)
 		displayName := name
 		if name != "" && id != "" {
-			if it.IsFolder {
+			if isFolder {
 				displayName = fmt.Sprintf("%s (ID%s)", name, id)
 			} else {
-				ext := path.Ext(strings.TrimSpace(it.Path))
-				if ext == "" {
-					ext = path.Ext(name)
+				ext := resolveFileExt(it)
+				baseName := name
+				if nameExt := path.Ext(name); nameExt != "" {
+					baseName = strings.TrimSpace(strings.TrimSuffix(name, nameExt))
 				}
 
-				base := strings.TrimSpace(strings.TrimSuffix(name, ext))
 				episodeCode := ""
-				if m := episodeCodeRegexp.FindString(base); m != "" {
+				if m := episodeCodeRegexp.FindString(baseName); m != "" {
 					episodeCode = strings.ToUpper(m)
 				} else if it.ParentIndex > 0 && it.IndexNumber > 0 {
 					episodeCode = fmt.Sprintf("S%02dE%02d", it.ParentIndex, it.IndexNumber)
 				}
 
-				title := strings.TrimSpace(base)
+				title := strings.TrimSpace(baseName)
 				if episodeCode != "" {
 					title = strings.TrimSpace(episodeCodeRegexp.ReplaceAllString(title, ""))
 					title = strings.TrimSpace(strings.Trim(title, "-_:[]() "))
@@ -142,7 +263,7 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 					}
 				}
 				if core == "" {
-					core = base
+					core = baseName
 				}
 
 				if episodeCode != "" {
@@ -156,20 +277,34 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 			}
 		}
 
-		obj := &model.Object{
-			ID:       id,
-			Name:     displayName,
-			Path:     path.Join(parentPath, displayName),
-			Size:     it.Size,
-			Modified: modified,
-			IsFolder: it.IsFolder,
+		seriesID := strings.TrimSpace(it.SeriesID)
+		if seriesID == "" {
+			seriesID = fallbackSeriesID
 		}
-		if it.IsFolder {
+		seasonID := ""
+		if strings.EqualFold(it.Type, "Season") {
+			seasonID = id
+		}
+
+		obj := &embyObj{
+			Object: model.Object{
+				ID:       id,
+				Name:     displayName,
+				Path:     path.Join(parentPath, displayName),
+				Size:     resolveItemSize(it),
+				Modified: modified,
+				IsFolder: isFolder,
+			},
+			ItemType: strings.TrimSpace(it.Type),
+			SeriesID: seriesID,
+			SeasonID: seasonID,
+		}
+		if isFolder {
 			obj.Size = 0
 		}
 		objs = append(objs, obj)
 	}
-	return objs, nil
+	return objs
 }
 
 func (d *Emby) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
@@ -198,34 +333,23 @@ func (d *Emby) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*
 			q.Set("api_key", d.token)
 			detailURL.RawQuery = q.Encode()
 
-			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, detailURL.String(), nil)
-			if reqErr == nil {
-				resp, doErr := d.client.Do(req)
-				if doErr == nil {
-					func() {
-						defer resp.Body.Close()
-						if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-							return
+			var detail itemDetailResp
+			if getErr := d.doGetJSON(ctx, detailURL.String(), &detail); getErr == nil && len(detail.MediaSources) > 0 {
+				for _, ms := range detail.MediaSources {
+					if strings.TrimSpace(ms.ID) != "" && ms.SupportsDirectStream {
+						mediaSourceID = strings.TrimSpace(ms.ID)
+						mediaContainer = extractMediaSourceContainer(ms)
+						break
+					}
+				}
+				if mediaSourceID == "" {
+					for _, ms := range detail.MediaSources {
+						if strings.TrimSpace(ms.ID) != "" {
+							mediaSourceID = strings.TrimSpace(ms.ID)
+							mediaContainer = extractMediaSourceContainer(ms)
+							break
 						}
-						var detail itemDetailResp
-						if decodeErr := json.NewDecoder(resp.Body).Decode(&detail); decodeErr != nil || len(detail.MediaSources) == 0 {
-							return
-						}
-						for i := range detail.MediaSources {
-							if strings.TrimSpace(detail.MediaSources[i].ID) != "" && detail.MediaSources[i].SupportsDirectStream {
-								mediaSourceID = strings.TrimSpace(detail.MediaSources[i].ID)
-								mediaContainer = strings.TrimSpace(detail.MediaSources[i].Container)
-								return
-							}
-						}
-						for i := range detail.MediaSources {
-							if strings.TrimSpace(detail.MediaSources[i].ID) != "" {
-								mediaSourceID = strings.TrimSpace(detail.MediaSources[i].ID)
-								mediaContainer = strings.TrimSpace(detail.MediaSources[i].Container)
-								return
-							}
-						}
-					}()
+					}
 				}
 			}
 		}
