@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,10 +20,14 @@ import (
 )
 
 const (
-	defaultPageSize     = 500
-	maxPageSize         = 5000
-	maxPaginationRounds = 25
-	itemFields          = "Path,Size,DateCreated,SeriesName,IndexNumber,ParentIndexNumber,Container,MediaSources"
+	defaultPageSize        = 500
+	maxPageSize            = 5000
+	maxPaginationRounds    = 25
+	maxErrorBodyBytes      = 4096
+	minRedirectLinkTTL     = 30 * time.Second
+	defaultRedirectLinkTTL = 5 * time.Minute
+	maxRedirectLinkTTL     = 5 * time.Minute
+	itemFields             = "Path,Size,DateCreated,SeriesName,IndexNumber,ParentIndexNumber,Container,MediaSources"
 )
 
 var episodeCodeRegexp = regexp.MustCompile(`(?i)\bS\d{1,2}E\d{1,2}\b`)
@@ -44,10 +49,194 @@ func (d *Emby) httpClient() *http.Client {
 	return base.HttpClient
 }
 
+func (d *Emby) noRedirectClient() *http.Client {
+	c := *d.httpClient()
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &c
+}
+
+func buildEmbyURL(baseURL string, segments ...string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+	if err != nil {
+		return nil, err
+	}
+	if len(segments) == 0 {
+		return u, nil
+	}
+	escaped := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		escaped = append(escaped, url.PathEscape(seg))
+	}
+	prefix := strings.TrimRight(u.EscapedPath(), "/")
+	rawPath := prefix + "/" + strings.Join(escaped, "/")
+	u.RawPath = rawPath
+	if decoded, decErr := url.PathUnescape(rawPath); decErr == nil {
+		u.Path = decoded
+	} else {
+		u.Path = rawPath
+	}
+	return u, nil
+}
+
+func (d *Emby) redactSecrets(s string) string {
+	for _, secret := range []string{d.token, d.Password} {
+		if secret == "" {
+			continue
+		}
+		s = strings.ReplaceAll(s, secret, "***")
+		if esc := url.QueryEscape(secret); esc != secret {
+			s = strings.ReplaceAll(s, esc, "***")
+		}
+	}
+	return s
+}
+
+func (d *Emby) sanitizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		safeURL := urlErr.URL
+		if parsed, parseErr := url.Parse(safeURL); parseErr == nil {
+			q := parsed.Query()
+			changed := false
+			for k := range q {
+				kl := strings.ToLower(k)
+				if kl == "api_key" || kl == "x-emby-token" {
+					q.Set(k, "***")
+					changed = true
+				}
+			}
+			if changed {
+				parsed.RawQuery = q.Encode()
+				safeURL = parsed.String()
+			}
+		}
+		safeURL = d.redactSecrets(safeURL)
+		inner := urlErr.Err
+		if inner != nil {
+			orig := inner.Error()
+			redacted := d.redactSecrets(orig)
+			if redacted != orig {
+				inner = errors.New(redacted)
+			}
+		}
+		return &url.Error{Op: urlErr.Op, URL: safeURL, Err: inner}
+	}
+	return errors.New(d.redactSecrets(err.Error()))
+}
+
+func urlContainsSecret(rawURL, token string) bool {
+	if parsed, err := url.Parse(rawURL); err == nil {
+		for k := range parsed.Query() {
+			kl := strings.ToLower(k)
+			if kl == "api_key" || kl == "x-emby-token" {
+				return true
+			}
+		}
+	}
+	if token != "" {
+		if strings.Contains(rawURL, token) || strings.Contains(rawURL, url.QueryEscape(token)) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRedirectTTL(u *url.URL) time.Duration {
+	if u == nil {
+		return defaultRedirectLinkTTL
+	}
+	var ttl time.Duration
+	found := false
+	q := u.Query()
+	for k, vals := range q {
+		if len(vals) == 0 {
+			continue
+		}
+		switch strings.ToLower(k) {
+		case "x-amz-expires":
+			if secs, err := strconv.ParseInt(vals[0], 10, 64); err == nil && secs > 0 {
+				ttl = time.Duration(secs)*time.Second - 60*time.Second
+				found = true
+			}
+		case "expires":
+			if !found {
+				if ts, err := strconv.ParseInt(vals[0], 10, 64); err == nil && ts > 0 {
+					ttl = time.Until(time.Unix(ts, 0)) - 60*time.Second
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		return defaultRedirectLinkTTL
+	}
+	if ttl < minRedirectLinkTTL {
+		return minRedirectLinkTTL
+	}
+	if ttl > maxRedirectLinkTTL {
+		return maxRedirectLinkTTL
+	}
+	return ttl
+}
+
+func (d *Emby) resolveRedirectURL(ctx context.Context, targetURL string) (string, time.Duration, bool) {
+	tryResolve := func(method string, addRange bool) (string, time.Duration, bool, int) {
+		req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
+		if err != nil {
+			return "", 0, false, 0
+		}
+		req.Header.Set("User-Agent", base.UserAgent)
+		if d.token != "" {
+			req.Header.Set("X-Emby-Token", d.token)
+		}
+		if addRange {
+			req.Header.Set("Range", "bytes=0-0")
+		}
+		resp, err := d.noRedirectClient().Do(req)
+		if err != nil {
+			return "", 0, false, 0
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
+		_ = resp.Body.Close()
+
+		switch resp.StatusCode {
+		case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				return "", 0, false, resp.StatusCode
+			}
+			ref, parseErr := req.URL.Parse(loc)
+			if parseErr != nil || (ref.Scheme != "http" && ref.Scheme != "https") {
+				return "", 0, false, resp.StatusCode
+			}
+			return ref.String(), parseRedirectTTL(ref), true, resp.StatusCode
+		default:
+			return "", 0, false, resp.StatusCode
+		}
+	}
+
+	resolved, ttl, ok, status := tryResolve(http.MethodHead, false)
+	if ok {
+		return resolved, ttl, true
+	}
+	switch status {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		if resolved, ttl, ok, _ = tryResolve(http.MethodGet, true); ok {
+			return resolved, ttl, true
+		}
+	}
+	return "", 0, false
+}
+
 func (d *Emby) doGetJSON(ctx context.Context, rawURL string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return err
+		return d.sanitizeError(err)
 	}
 	if d.token != "" {
 		req.Header.Set("X-Emby-Token", d.token)
@@ -55,13 +244,13 @@ func (d *Emby) doGetJSON(ctx context.Context, rawURL string, out any) error {
 
 	resp, err := d.httpClient().Do(req)
 	if err != nil {
-		return err
+		return d.sanitizeError(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("emby request failed: status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(body)))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		return fmt.Errorf("emby request failed: status=%d body=%s", resp.StatusCode, d.redactSecrets(strings.TrimSpace(string(body))))
 	}
 
 	return json.NewDecoder(resp.Body).Decode(out)
@@ -76,23 +265,26 @@ func (d *Emby) login(ctx context.Context) error {
 		return err
 	}
 
-	endpoint := d.URL + "/Users/AuthenticateByName"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	u, err := buildEmbyURL(d.URL, "Users", "AuthenticateByName")
 	if err != nil {
 		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(payload))
+	if err != nil {
+		return d.sanitizeError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Emby-Authorization", `MediaBrowser Client="OpenList", Device="OpenList", DeviceId="openlist-emby", Version="1.0.0"`)
 
 	resp, err := d.httpClient().Do(req)
 	if err != nil {
-		return err
+		return d.sanitizeError(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("emby auth failed: status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(body)))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		return fmt.Errorf("emby auth failed: status=%d body=%s", resp.StatusCode, d.redactSecrets(strings.TrimSpace(string(body))))
 	}
 
 	var data authResp
@@ -109,13 +301,10 @@ func (d *Emby) login(ctx context.Context) error {
 }
 
 func (d *Emby) getViews(ctx context.Context) (*listResp, error) {
-	u, err := url.Parse(d.URL + "/Users/" + d.userID + "/Views")
+	u, err := buildEmbyURL(d.URL, "Users", d.userID, "Views")
 	if err != nil {
 		return nil, err
 	}
-	q := u.Query()
-	q.Set("api_key", d.token)
-	u.RawQuery = q.Encode()
 
 	var data listResp
 	if err := d.doGetJSON(ctx, u.String(), &data); err == nil {
@@ -125,7 +314,7 @@ func (d *Emby) getViews(ctx context.Context) (*listResp, error) {
 }
 
 func (d *Emby) getItemsPage(ctx context.Context, parentID string, startIndex, limit int) (*listResp, error) {
-	u, err := url.Parse(d.URL + "/Users/" + d.userID + "/Items")
+	u, err := buildEmbyURL(d.URL, "Users", d.userID, "Items")
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +330,6 @@ func (d *Emby) getItemsPage(ctx context.Context, parentID string, startIndex, li
 	} else if startIndex > 0 {
 		q.Set("StartIndex", strconv.Itoa(startIndex))
 	}
-	q.Set("api_key", d.token)
 	u.RawQuery = q.Encode()
 
 	var data listResp
@@ -152,14 +340,13 @@ func (d *Emby) getItemsPage(ctx context.Context, parentID string, startIndex, li
 }
 
 func (d *Emby) getSeasons(ctx context.Context, seriesID string) (*listResp, error) {
-	u, err := url.Parse(d.URL + "/Shows/" + seriesID + "/Seasons")
+	u, err := buildEmbyURL(d.URL, "Shows", seriesID, "Seasons")
 	if err != nil {
 		return nil, err
 	}
 	q := u.Query()
 	q.Set("UserId", d.userID)
 	q.Set("Fields", "DateCreated,Path")
-	q.Set("api_key", d.token)
 	u.RawQuery = q.Encode()
 
 	var data listResp
@@ -170,7 +357,7 @@ func (d *Emby) getSeasons(ctx context.Context, seriesID string) (*listResp, erro
 }
 
 func (d *Emby) getEpisodesPage(ctx context.Context, seriesID, seasonID string, startIndex, limit int) (*listResp, error) {
-	u, err := url.Parse(d.URL + "/Shows/" + seriesID + "/Episodes")
+	u, err := buildEmbyURL(d.URL, "Shows", seriesID, "Episodes")
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +373,6 @@ func (d *Emby) getEpisodesPage(ctx context.Context, seriesID, seasonID string, s
 	} else if startIndex > 0 {
 		q.Set("StartIndex", strconv.Itoa(startIndex))
 	}
-	q.Set("api_key", d.token)
 	u.RawQuery = q.Encode()
 
 	var data listResp

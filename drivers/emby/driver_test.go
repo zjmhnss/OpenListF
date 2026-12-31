@@ -449,3 +449,299 @@ func TestLinkNormalizesContainer(t *testing.T) {
 		})
 	}
 }
+
+func TestInternalAPIsUseHeaderOnlyAuth(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.Path)
+		if r.Header.Get("X-Emby-Token") != "test-key" {
+			t.Errorf("%s: missing X-Emby-Token header", r.URL.Path)
+		}
+		if r.URL.Query().Has("api_key") || strings.Contains(r.URL.RawQuery, "test-key") {
+			t.Errorf("%s: unexpected secret in query %q", r.URL.Path, r.URL.RawQuery)
+		}
+		switch r.URL.Path {
+		case "/Users/user-1/Views", "/Users/user-1/Items", "/Shows/s1/Seasons", "/Shows/s1/Episodes":
+			writeJSON(w, listResp{Items: nil, TotalRecordCount: 0})
+		case "/Users/user-1/Items/m1":
+			writeJSON(w, itemDetailResp{})
+		case "/Videos/m1/stream":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	d := newTestEmby(srv, "", 500)
+	if _, err := d.getViews(context.Background()); err != nil {
+		t.Fatalf("getViews failed: %v", err)
+	}
+	if _, err := d.getItemsPage(context.Background(), "p1", 0, 10); err != nil {
+		t.Fatalf("getItemsPage failed: %v", err)
+	}
+	if _, err := d.getSeasons(context.Background(), "s1"); err != nil {
+		t.Fatalf("getSeasons failed: %v", err)
+	}
+	if _, err := d.getEpisodesPage(context.Background(), "s1", "sea1", 0, 10); err != nil {
+		t.Fatalf("getEpisodesPage failed: %v", err)
+	}
+	if _, err := d.Link(context.Background(), &model.Object{ID: "m1", Name: "movie"}, model.LinkArgs{}); err != nil {
+		t.Fatalf("Link failed: %v", err)
+	}
+	if len(seen) < 5 {
+		t.Fatalf("expected all 5 endpoints to be called, got %v", seen)
+	}
+}
+
+func TestSecretRedactionAndErrorBodyLimit(t *testing.T) {
+	t.Run("doGetJSON redacts token and caps error body at 4096 bytes", func(t *testing.T) {
+		longBody := "prefix secret-tok-123 " + strings.Repeat("A", 6000) + " tail-marker"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, longBody, http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		d := newTestEmby(srv, "", 500)
+		d.token = "secret-tok-123"
+		var out listResp
+		err := d.doGetJSON(context.Background(), srv.URL+"/fail?api_key=secret-tok-123", &out)
+		if err == nil {
+			t.Fatalf("expected error")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "secret-tok-123") {
+			t.Fatalf("error leaked token: %s", msg)
+		}
+		if strings.Contains(msg, "tail-marker") {
+			t.Fatalf("expected error body to be capped at %d bytes", maxErrorBodyBytes)
+		}
+		if !strings.Contains(msg, "***") {
+			t.Fatalf("expected redacted marker *** in error: %s", msg)
+		}
+	})
+
+	t.Run("doGetJSON sanitizes network url.Error", func(t *testing.T) {
+		d := newTestEmby(httptest.NewServer(http.NotFoundHandler()), "", 500)
+		d.token = "tok+special=1"
+		d.client = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, fmt.Errorf("dial failed for %s", req.URL.String())
+			}),
+		}
+		var out listResp
+		err := d.doGetJSON(context.Background(), "https://example.invalid/Items?api_key=tok%2Bspecial%3D1", &out)
+		if err == nil {
+			t.Fatalf("expected error")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "tok+special=1") || strings.Contains(msg, "tok%2Bspecial%3D1") {
+			t.Fatalf("network error leaked token: %s", msg)
+		}
+		if !strings.Contains(msg, "***") {
+			t.Fatalf("expected *** in sanitized network error: %s", msg)
+		}
+	})
+
+	t.Run("login redacts password in error response", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "bad creds: my-super-pw", http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		d := newTestEmby(srv, "", 500)
+		d.Username = "alice"
+		d.Password = "my-super-pw"
+		err := d.login(context.Background())
+		if err == nil {
+			t.Fatalf("expected login error")
+		}
+		if strings.Contains(err.Error(), "my-super-pw") {
+			t.Fatalf("login error leaked password: %s", err.Error())
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestBuildEmbyURLEscapesSegments(t *testing.T) {
+	u, err := buildEmbyURL("https://emby.example.com/sub/", "Users", "../secret", "Items", "a/b c")
+	if err != nil {
+		t.Fatalf("buildEmbyURL failed: %v", err)
+	}
+	want := "https://emby.example.com/sub/Users/..%2Fsecret/Items/a%2Fb%20c"
+	if u.String() != want {
+		t.Fatalf("want %q, got %q", want, u.String())
+	}
+}
+
+func TestLinkHideApiKeyModes(t *testing.T) {
+	cleanTarget := "https://cdn.example.com/file.mkv?X-Amz-Expires=900&sig=abc"
+
+	t.Run("auto resolves HEAD 302 and sets Expiration", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/Users/user-1/Items/item-1":
+				writeJSON(w, itemDetailResp{MediaSources: []embyMediaSource{{ID: "ms1", Container: "mkv", SupportsDirectStream: true}}})
+			case "/Videos/item-1/stream.mkv":
+				if r.Method != http.MethodHead {
+					t.Errorf("expected HEAD first, got %s", r.Method)
+				}
+				if r.Header.Get("X-Emby-Token") != "test-key" {
+					t.Errorf("missing X-Emby-Token header")
+				}
+				if r.URL.Query().Has("api_key") {
+					t.Errorf("redirect probe must not send api_key in query")
+				}
+				w.Header().Set("Location", cleanTarget)
+				w.WriteHeader(http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		d := newTestEmby(srv, "", 500) // empty HideApiKey defaults to auto
+		lnk, err := d.Link(context.Background(), &model.Object{ID: "item-1", Name: "m.mkv"}, model.LinkArgs{})
+		if err != nil {
+			t.Fatalf("Link failed: %v", err)
+		}
+		if lnk.URL != cleanTarget {
+			t.Fatalf("want %q, got %q", cleanTarget, lnk.URL)
+		}
+		if strings.Contains(lnk.URL, "test-key") || strings.Contains(lnk.URL, "api_key") {
+			t.Fatalf("resolved URL leaked secret: %q", lnk.URL)
+		}
+		if lnk.Expiration == nil || *lnk.Expiration < minRedirectLinkTTL || *lnk.Expiration > maxRedirectLinkTTL {
+			t.Fatalf("unexpected expiration: %v", lnk.Expiration)
+		}
+	})
+
+	t.Run("auto falls back from HEAD 405 to GET Range bytes=0-0", func(t *testing.T) {
+		var gotRange string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/Users/user-1/Items/item-1":
+				writeJSON(w, itemDetailResp{MediaSources: []embyMediaSource{{ID: "ms1", Container: "mp4", SupportsDirectStream: true}}})
+			case "/Videos/item-1/stream.mp4":
+				if r.Method == http.MethodHead {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				gotRange = r.Header.Get("Range")
+				w.Header().Set("Location", cleanTarget)
+				w.WriteHeader(http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		d := newTestEmby(srv, "", 500)
+		d.HideApiKey = "auto"
+		lnk, err := d.Link(context.Background(), &model.Object{ID: "item-1", Name: "m.mp4"}, model.LinkArgs{})
+		if err != nil {
+			t.Fatalf("Link failed: %v", err)
+		}
+		if gotRange != "bytes=0-0" {
+			t.Fatalf("expected GET fallback Range bytes=0-0, got %q", gotRange)
+		}
+		if lnk.URL != cleanTarget {
+			t.Fatalf("want %q, got %q", cleanTarget, lnk.URL)
+		}
+	})
+
+	t.Run("auto falls back to query api_key when upstream streams 200 directly", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/Users/user-1/Items/item-1":
+				writeJSON(w, itemDetailResp{MediaSources: []embyMediaSource{{ID: "ms1", Container: "mkv", SupportsDirectStream: true}}})
+			case "/Videos/item-1/stream.mkv":
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		d := newTestEmby(srv, "", 500)
+		d.HideApiKey = "auto"
+		lnk, err := d.Link(context.Background(), &model.Object{ID: "item-1", Name: "m.mkv"}, model.LinkArgs{})
+		if err != nil {
+			t.Fatalf("Link failed: %v", err)
+		}
+		if !strings.Contains(lnk.URL, "api_key=test-key") {
+			t.Fatalf("expected auto fallback to query api_key on 200, got %q", lnk.URL)
+		}
+	})
+
+	t.Run("strict never exposes api_key on 200 or leaking 302", func(t *testing.T) {
+		for _, mode := range []string{"direct-200", "leaking-302"} {
+			t.Run(mode, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/Users/user-1/Items/item-1":
+						writeJSON(w, itemDetailResp{MediaSources: []embyMediaSource{{ID: "ms1", Container: "mkv", SupportsDirectStream: true}}})
+					case "/Videos/item-1/stream.mkv":
+						if mode == "leaking-302" {
+							w.Header().Set("Location", "https://upstream.example.com/file?api_key=test-key")
+							w.WriteHeader(http.StatusFound)
+							return
+						}
+						w.WriteHeader(http.StatusOK)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				d := newTestEmby(srv, "", 500)
+				d.HideApiKey = "strict"
+				lnk, err := d.Link(context.Background(), &model.Object{ID: "item-1", Name: "m.mkv"}, model.LinkArgs{})
+				if err != nil {
+					t.Fatalf("Link failed: %v", err)
+				}
+				if strings.Contains(lnk.URL, "api_key") || strings.Contains(lnk.URL, "test-key") {
+					t.Fatalf("strict mode leaked secret in URL: %q", lnk.URL)
+				}
+				if lnk.Header.Get("X-Emby-Token") != "test-key" {
+					t.Fatalf("expected X-Emby-Token header in strict fallback, got %v", lnk.Header)
+				}
+			})
+		}
+	})
+
+	t.Run("off skips redirect probe and returns query api_key", func(t *testing.T) {
+		probed := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/Users/user-1/Items/item-1":
+				writeJSON(w, itemDetailResp{MediaSources: []embyMediaSource{{ID: "ms1", Container: "mkv", SupportsDirectStream: true}}})
+			case "/Videos/item-1/stream.mkv":
+				probed = true
+				w.Header().Set("Location", cleanTarget)
+				w.WriteHeader(http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		d := newTestEmby(srv, "", 500)
+		d.HideApiKey = "off"
+		lnk, err := d.Link(context.Background(), &model.Object{ID: "item-1", Name: "m.mkv"}, model.LinkArgs{})
+		if err != nil {
+			t.Fatalf("Link failed: %v", err)
+		}
+		if probed {
+			t.Fatalf("expected off mode to skip redirect probe")
+		}
+		if !strings.Contains(lnk.URL, "api_key=test-key") {
+			t.Fatalf("expected off mode to include api_key, got %q", lnk.URL)
+		}
+	})
+}

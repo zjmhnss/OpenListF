@@ -316,21 +316,16 @@ func (d *Emby) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*
 		return nil, fmt.Errorf("invalid file id")
 	}
 
-	u, err := url.Parse(d.URL)
-	if err != nil {
-		return nil, err
-	}
 	linkMethod := strings.ToLower(strings.TrimSpace(d.LinkMethod))
 	useDownload := linkMethod == "download"
 
 	mediaSourceID := ""
 	mediaContainer := ""
 	if !useDownload {
-		detailURL, parseErr := url.Parse(d.URL + "/Users/" + d.userID + "/Items/" + fileID)
+		detailURL, parseErr := buildEmbyURL(d.URL, "Users", d.userID, "Items", fileID)
 		if parseErr == nil {
 			q := detailURL.Query()
 			q.Set("Fields", "MediaSources")
-			q.Set("api_key", d.token)
 			detailURL.RawQuery = q.Encode()
 
 			var detail itemDetailResp
@@ -355,17 +350,21 @@ func (d *Emby) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*
 		}
 	}
 
+	var (
+		u   *url.URL
+		err error
+	)
 	if useDownload {
-		u.Path = path.Join(u.Path, "/Items", fileID, "Download")
+		u, err = buildEmbyURL(d.URL, "Items", fileID, "Download")
+	} else if mediaContainer != "" {
+		u, err = buildEmbyURL(d.URL, "Videos", fileID, "stream."+mediaContainer)
 	} else {
-		if mediaContainer != "" {
-			u.Path = path.Join(u.Path, "/Videos", fileID, "stream."+mediaContainer)
-		} else {
-			u.Path = path.Join(u.Path, "/Videos", fileID, "stream")
-		}
+		u, err = buildEmbyURL(d.URL, "Videos", fileID, "stream")
+	}
+	if err != nil {
+		return nil, err
 	}
 	q := u.Query()
-	q.Set("api_key", d.token)
 	if mediaSourceID != "" {
 		q.Set("MediaSourceId", mediaSourceID)
 	}
@@ -374,6 +373,37 @@ func (d *Emby) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*
 	}
 	u.RawQuery = q.Encode()
 
+	hideMode := strings.ToLower(strings.TrimSpace(d.HideApiKey))
+	if hideMode == "" {
+		hideMode = "auto"
+	}
+
+	if hideMode != "off" {
+		if resolved, ttl, ok := d.resolveRedirectURL(ctx, u.String()); ok {
+			if hideMode != "strict" || !urlContainsSecret(resolved, d.token) {
+				return &model.Link{
+					URL:        resolved,
+					Expiration: &ttl,
+					Header: http.Header{
+						"User-Agent": []string{base.UserAgent},
+					},
+				}, nil
+			}
+		}
+	}
+
+	if hideMode == "strict" {
+		return &model.Link{
+			URL: u.String(),
+			Header: http.Header{
+				"User-Agent":   []string{base.UserAgent},
+				"X-Emby-Token": []string{d.token},
+			},
+		}, nil
+	}
+
+	q.Set("api_key", d.token)
+	u.RawQuery = q.Encode()
 	return &model.Link{
 		URL: u.String(),
 		Header: http.Header{
